@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# runtime state and output
+out/
+vids/
+webui_data/
+
+# downloaded artifacts
+*.log
+*.mp4
+*.m3u8
+*.ts
+
+# editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
