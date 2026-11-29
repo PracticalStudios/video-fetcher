@@ -39,6 +39,16 @@ python webui.py
 python webui.py --port 9000 --open
 ```
 
+On Windows, double-click `webui.bat` or run it from a terminal:
+
+```bat
+webui.bat
+webui.bat --port 9000
+```
+
+The launcher finds Python, starts `webui.py`, opens the browser, and passes any
+extra arguments through.
+
 The server binds to `127.0.0.1` by default. It serves a single-page UI plus a
 small JSON API for adding links, watching jobs, reading logs, and playing or
 deleting finished files.
