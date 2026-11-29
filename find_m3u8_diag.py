@@ -499,6 +499,7 @@ def diagnose_playlist(
         "url": url,
         "ok": res["ok"],
         "status": res["status"],
+        "denied": res["status"] in (401, 403),
         "error": res["error"],
         "content_type": res["headers"].get("Content-Type") or res["headers"].get("content-type"),
         "bytes": len(res["body"]),
@@ -1030,6 +1031,7 @@ def run_probe(
     page_host = urlsplit(page_final_url).netloc
     playlist_hits = []
     gated: list[str] = []
+    denied: list[str] = []
     for kind, url in signals["candidates"]:
         if is_cancelled():
             return cancel_result()
@@ -1049,6 +1051,8 @@ def run_probe(
             playlist_hits.append((kind, url, info))
         elif info["is_gate"]:
             gated.append(url)
+        elif info.get("denied"):
+            denied.append(url)
 
     # --- verdict + save ---
     emit.hr("VERDICT")
@@ -1058,6 +1062,12 @@ def run_probe(
             emit("  DIAG: the playlist URL needs the same vfy cookie as the page.")
             emit("  next: re-run; if it still fails, the gate may bind vfy to IP or UA.")
             error = "playlist URL served the cookie gate instead of #EXTM3U"
+        elif denied:
+            emit("  the playlist URL was denied by the server (HTTP 401/403).")
+            emit("  DIAG: this is an access-control response, not a missing-candidate bug.")
+            emit("  the site's player receives the playlist through its own envelope;")
+            emit("  this tool does not implement that envelope.")
+            error = "playlist denied by the server (HTTP 401/403)"
         else:
             emit("  no candidate body was #EXTM3U.")
             emit("  next: the player JS may build the URL after load, or it needs extra headers.")
