@@ -34,11 +34,14 @@ import webui  # noqa: E402
 
 FAKE = {"segment_count": 4, "segment_delay": 0.02}
 TS_BYTES = b""
+VFY = "0123456789abcdef" * 2 + "." + "fedcba9876543210"
 
 GATE_HTML = (
     "<!DOCTYPE html><html><head><title>checking</title></head><body>"
     '<div>잠시만 기다려주세요</div>'
-    '<script>document.cookie="vfy=abc";</script></body></html>'
+    '<script>fetch("/drm-key?issue=1",{headers:{"X-Requested-With":"XMLHttpRequest"}})'
+    ".then(function(r){return r.text()}).then(function(v){"
+    'document.cookie="vfy="+v+";path=/";});</script></body></html>'
 )
 
 
@@ -90,16 +93,20 @@ class FakeHandler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         cookie = self.headers.get("Cookie") or ""
 
+        if parsed.path == "/drm-key":
+            self._send(VFY.encode(), "text/plain; charset=UTF-8")
+            return
+
         if parsed.path == "/item":
             item_id = (query.get("items_id") or ["0"])[0]
-            if "vfy=" in cookie:
+            if f"vfy={VFY}" in cookie:
                 self._send(item_html(base, item_id).encode(), "text/html; charset=UTF-8")
             else:
                 self._send(GATE_HTML.encode(), "text/html")
             return
 
         if parsed.path.startswith("/video_") and parsed.path.endswith(".shtml"):
-            if "vfy=" not in cookie:
+            if f"vfy={VFY}" not in cookie:
                 self._send(GATE_HTML.encode(), "text/html")
                 return
             item_id = parsed.path[len("/video_"):-len(".shtml")]

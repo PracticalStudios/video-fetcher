@@ -3,7 +3,7 @@
 
 Goal: given a page URL, print enough evidence to see
   - whether the JS cookie gate fired
-  - whether vfy can be minted locally
+  - whether the gate will issue a vfy token
   - where the playlist URL is buried
   - whether that URL is actually #EXTM3U
 
@@ -95,6 +95,7 @@ PATTERNS = {
 SEGMENT_TIMEOUT = 120
 SEGMENT_RETRIES = 3
 URI_ATTR = re.compile(r"""URI=["']([^"']+)["']""", re.I)
+VFY_TOKEN = re.compile(r"[a-f0-9]{32}\.[a-f0-9]{16}")
 
 
 class ProbeLog:
@@ -310,7 +311,7 @@ def build_headers(
 
 
 def cookie_for(url: str, cookie: str | None, cookie_host: str | None) -> str | None:
-    """Return the invented vfy cookie only for the host that minted it.
+    """Return the minted vfy cookie only for the host that issued it.
 
     A browser never sends a host-only cookie to another domain, and the
     segment CDNs do not need it.
@@ -372,6 +373,33 @@ def http_get(
         result["error"] = f"{type(exc).__name__}: {exc}"
     result["elapsed_s"] = round(time.time() - started, 3)
     return result
+
+
+def mint_vfy(origin: str, ua: str, referer: str, emit: ProbeLog) -> tuple[str, str]:
+    """Ask the gate endpoint for the token that belongs in the vfy cookie.
+
+    The gate page fetches /drm-key?issue=1 with X-Requested-With and accepts
+    a token shaped like 32 hex chars, a dot, then 16 hex chars. A made-up
+    value no longer passes, so call the same endpoint and replay its token.
+    Keep the old random value as a fallback for hosts without the endpoint.
+    """
+    endpoint = urljoin(origin, "/drm-key?issue=1")
+    res = http_get(
+        endpoint,
+        ua,
+        referer=referer,
+        extra={"Accept": "*/*", "X-Requested-With": "XMLHttpRequest"},
+    )
+    token = res["body"].decode("utf-8", "replace").strip()
+    emit(f"  token endpoint        {endpoint}")
+    emit(f"  token response        ok={res['ok']} status={res['status']} bytes={len(res['body'])}")
+    if res["error"]:
+        emit(f"  token error           {res['error']}")
+    if res["ok"] and VFY_TOKEN.fullmatch(token):
+        return token, "issued by /drm-key"
+
+    emit(f"  token body            {snippet(token, 200)!r}")
+    return secrets.token_hex(16), "random fallback (endpoint unavailable)"
 
 
 def print_response(label: str, res: dict, emit: ProbeLog, body_chars: int = 500) -> None:
@@ -905,14 +933,16 @@ def run_probe(
 
     ua = ANDROID_UA if args.android else DESKTOP_UA
     origin = "{uri.scheme}://{uri.netloc}/".format(uri=urlparse(page_url))
-    minted = "vfy=" + secrets.token_hex(16)
 
     emit("find_m3u8_diag")
     emit(f"  target                {page_url}")
     emit(f"  origin                {origin}")
     emit(f"  ua                    {ua}")
+
+    token, token_source = mint_vfy(origin, ua, page_url, emit)
+    minted = "vfy=" + token
     emit(f"  minted cookie         {minted}")
-    emit("  note                  server does not Set-Cookie vfy; we invent it")
+    emit(f"  token source          {token_source}")
 
     if is_cancelled():
         return cancel_result()
@@ -927,16 +957,16 @@ def run_probe(
         if gate_res["ok"] and not looks_like_gate(gate_res["body"].decode("utf-8", "replace")):
             emit("  DIAG: gate did NOT fire. Cookie may already be optional on this URL.")
         elif gate_res["ok"]:
-            emit("  DIAG: gate fired. Next step mints vfy locally; no browser needed.")
+            emit("  DIAG: gate fired. Next step requests a vfy token; no browser needed.")
         if gate_res["set_cookie"]:
             emit("  DIAG: unexpected Set-Cookie on the gate. Capture those names.")
         else:
-            emit("  DIAG: no Set-Cookie. vfy is client-side only.")
+            emit("  DIAG: no Set-Cookie. vfy is set by the gate JS.")
 
     if is_cancelled():
         return cancel_result()
 
-    # --- step 2: minted vfy ---
+    # --- step 2: issued vfy ---
     mark("page")
     page_res = http_get(page_url, ua, cookie=minted, referer=origin)
     print_response("STEP 2  minted vfy cookie", page_res, emit, body_chars=400)
@@ -952,10 +982,10 @@ def run_probe(
         emit("\nSTOPPED: could not fetch item page with vfy cookie.")
         return {"rc": 2, "playlists": [], "title": page_title, "error": "fetch with vfy cookie failed"}
     if looks_like_gate(html) and "data-video-url" not in html:
-        emit("\nSTOPPED: still on the gate after minting vfy.")
-        emit("  next things to try: persist cookie across two requests, add more headers,")
-        emit("  or run the gate JS in a real browser and dump cookies.")
-        return {"rc": 3, "playlists": [], "title": page_title, "error": "still gated after minting vfy"}
+        emit("\nSTOPPED: still on the gate after issuing vfy.")
+        emit("  the gate rejected the token; it may be one-time, IP-bound, or need more headers.")
+        emit("  next: re-run, try --android, inspect the token response, or open the page in a browser.")
+        return {"rc": 3, "playlists": [], "title": page_title, "error": "still gated after issuing vfy"}
 
     if is_cancelled():
         return cancel_result()
