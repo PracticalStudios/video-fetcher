@@ -356,7 +356,7 @@ class JobManager:
         with self.cv:
             active = {j.link for j in self.jobs if j.status in ACTIVE_STATUSES}
             for value in values:
-                link = value.strip()
+                link = engine.normalize_link(value)
                 if not link:
                     continue
                 if link in active:

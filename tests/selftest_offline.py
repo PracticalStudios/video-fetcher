@@ -229,6 +229,18 @@ def test_name_extraction():
     check("mp4 name empty falls back", engine.mp4_filename("", "items_9") == "items_9.mp4")
 
 
+def test_link_parsing():
+    check("absolute URL kept", engine.normalize_link("https://example.com/x") == "https://example.com/x")
+    check("protocol-relative URL fixed", engine.normalize_link("//example.com/x") == "https://example.com/x")
+    check("UI text ignored", engine.normalize_link("failed Retry") is None)
+    check("button text ignored", engine.normalize_link("Copy link") is None)
+    check("relative path ignored", engine.normalize_link("/hls/abc.m3u8") is None)
+    check("comment ignored", engine.normalize_link("# note") is None)
+    check("script URL ignored", engine.normalize_link("https://st.example.com/main.js") is None)
+    check("image URL ignored", engine.normalize_link("https://example.com/poster.png") is None)
+    check("playlist URL kept", engine.normalize_link("https://example.com/a.m3u8") is not None)
+
+
 def test_cli(fake, tmp):
     out = tmp / "cli_out"
     args = [
@@ -269,6 +281,14 @@ def test_web_api(fake, tmp):
     api = WebApi(f"http://127.0.0.1:{server.server_address[1]}")
 
     try:
+        # --- non-link lines are ignored ---
+        status, payload = api.json(
+            "POST",
+            "/api/jobs",
+            {"links": "failed Retry\nCopy link\nDelete\n/hls/abc.m3u8"},
+        )
+        check("junk lines create no jobs", status == 200 and len(payload.get("created", [])) == 0, str(payload))
+
         # --- single job through the API ---
         status, payload = api.json("POST", "/api/jobs", {"links": fake.item_url("10")})
         check("create job returns 200", status == 200, str(payload))
@@ -422,6 +442,8 @@ def main() -> int:
     try:
         print("Name extraction")
         test_name_extraction()
+        print("Link parsing")
+        test_link_parsing()
         print("CLI engine")
         test_cli(fake, tmp)
         print("Web API, scheduler, cancel/retry, media")

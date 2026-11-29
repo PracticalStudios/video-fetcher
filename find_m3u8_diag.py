@@ -345,8 +345,8 @@ def http_get(
         "error": None,
         "request_headers": headers,
     }
-    req = Request(url, headers=headers)
     try:
+        req = Request(url, headers=headers)
         with urlopen(req, timeout=25) as resp:
             body = resp.read()
             result.update(
@@ -932,6 +932,17 @@ def run_probe(
             "error": "cancelled",
         }
 
+    normalized = normalize_link(page_url)
+    if normalized is None:
+        emit(f"  DIAG: not an absolute http(s) URL: {page_url}")
+        return {
+            "rc": 2,
+            "playlists": [],
+            "title": None,
+            "error": "link is not an absolute http(s) URL",
+        }
+    page_url = normalized
+
     ua = ANDROID_UA if args.android else DESKTOP_UA
     origin = "{uri.scheme}://{uri.netloc}/".format(uri=urlparse(page_url))
 
@@ -1183,17 +1194,42 @@ def run_probe(
     }
 
 
+STATIC_SUFFIXES = {
+    ".css", ".js", ".mjs", ".map", ".json", ".xml", ".txt", ".ico",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
+    ".woff", ".woff2", ".ttf", ".eot",
+}
+
+
+def normalize_link(value: str) -> str | None:
+    """Return an absolute http(s) URL, or None for a non-link line.
+
+    Accepts protocol-relative links. Rejects page text, log lines, relative
+    paths, and static assets such as scripts and images, so pasting a UI dump
+    does not create a job per line.
+    """
+    value = value.strip()
+    if not value or value.startswith("#"):
+        return None
+    if value.startswith("//"):
+        value = "https:" + value
+    parsed = urlparse(value)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        return None
+    if Path(parsed.path).suffix.lower() in STATIC_SUFFIXES:
+        return None
+    return value
+
+
 def read_links(path: Path) -> list[str]:
     text = path.read_text(encoding="utf-8-sig")
     links: list[str] = []
     seen: set[str] = set()
     for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line not in seen:
-            seen.add(line)
-            links.append(line)
+        link = normalize_link(raw)
+        if link and link not in seen:
+            seen.add(link)
+            links.append(link)
     return links
 
 
@@ -1202,10 +1238,10 @@ def collect_links(args: argparse.Namespace) -> list[str]:
     seen: set[str] = set()
 
     def add(value: str) -> None:
-        value = value.strip()
-        if value and value not in seen:
-            seen.add(value)
-            links.append(value)
+        link = normalize_link(value)
+        if link and link not in seen:
+            seen.add(link)
+            links.append(link)
 
     if args.url:
         add(args.url)
