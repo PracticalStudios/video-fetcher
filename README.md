@@ -6,6 +6,8 @@ A local command-line tool and web UI for downloading HLS (`.m3u8`) video streams
 
 - Takes a page URL, finds the playlist or media URL hidden in the HTML, and
   reports each step of the way in a per-link log.
+- Handles the newer gate: it requests the `vfy` token from `/drm-key?issue=1`
+  and unwraps `/hls/...` playlists through the site's ECDH/AES envelope.
 - Downloads every segment with Python's TLS stack, several files at a time and
   over persistent connections.
 - Remuxes the downloaded segments into an MP4 with `ffmpeg`, then removes the
@@ -17,8 +19,19 @@ A local command-line tool and web UI for downloading HLS (`.m3u8`) video streams
 
 - Python 3.10 or newer
 - `ffmpeg` available on `PATH`
+- `cryptography` for the newer envelope-protected pages:
 
-No third-party Python packages are needed.
+  ```bash
+  pip install cryptography
+  ```
+
+  Old-style playlists still work without it.
+
+## Quick download (Windows)
+
+Double-click `fetch.bat`, paste a video page URL, and press Enter. You can also
+drag a link from the browser onto `fetch.bat`. The finished MP4 is written to
+`out/`.
 
 ## Command line
 

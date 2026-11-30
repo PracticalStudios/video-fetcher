@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
-import re
 import shutil
 import threading
 import time
@@ -446,6 +445,11 @@ class JobManager:
         seg_dir = out / f"{job.stem}_segments"
         if seg_dir.exists():
             shutil.rmtree(seg_dir, ignore_errors=True)
+        for key_path in out.glob(f"{job.stem}*.key"):
+            try:
+                key_path.unlink()
+            except OSError:
+                pass
         try:
             job.log_path.unlink()
         except OSError:

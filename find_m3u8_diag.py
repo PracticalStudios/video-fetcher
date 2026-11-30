@@ -16,6 +16,14 @@ Once the mp4 exists, the saved playlist and the segment files are temp
 artifacts: --delete-segments (and the web UI by default) removes both, so
 only the mp4 is left in the output folder. A failed run keeps them.
 
+Newer pages add a second handshake after the vfy cookie. /hls/<32-hex>.m3u8
+is not served as plain HLS; the player script (ykk-yd.js) opens an envelope
+at https://yavidssgood.com/__kx/ using ECDH P-256 -> HKDF-SHA256 -> AES-GCM.
+The decrypted JSON carries the playlist text plus the 16-byte AES-128 key
+for its segments. That handshake is repeated here in Python. It needs the
+"cryptography" package (pip install cryptography); old-style playlists still
+work without it.
+
 Why not let ffmpeg fetch the segments itself: this Windows ffmpeg build
 uses the built-in Schannel TLS stack, whose handshake to the video host
 behind Cloudflare fails with "Creating security context failed
@@ -41,9 +49,11 @@ plus a final tally.
 from __future__ import annotations
 
 import argparse
+import base64
 import html as html_lib
 import http.client
 import json
+import os
 import re
 import secrets
 import shutil
@@ -96,6 +106,17 @@ SEGMENT_TIMEOUT = 120
 SEGMENT_RETRIES = 3
 URI_ATTR = re.compile(r"""URI=["']([^"']+)["']""", re.I)
 VFY_TOKEN = re.compile(r"[a-f0-9]{32}\.[a-f0-9]{16}")
+
+# Playlists that the player script unwraps through the /__kx/ envelope.
+HLS_ITEM_RE = re.compile(r"/hls/([0-9A-Fa-f]{32})\.m3u8$")
+FOLDER_ITEM_RE = re.compile(r"^/([0-9A-Fa-f]{32})/items1\.(?:m3u8|shtml)$")
+KEY_URI_RE = re.compile(r"/__k/([0-9A-Fa-f]{32})$")
+RELAY_PATH_RE = re.compile(r"^/media/[A-Za-z0-9_-]{40,7000}(?:\.shtml|/index\.m3u8)?$")
+
+# ykk-yd.js hardcodes this origin. The environment override lets the
+# offline self-test point the handshake at its own fake server.
+ENVELOPE_ORIGIN = os.environ.get("YASY_ENVELOPE_ORIGIN", "https://yavidssgood.com").rstrip("/")
+ENVELOPE_BATCH = 8
 
 
 class ProbeLog:
@@ -329,6 +350,8 @@ def http_get(
     cookie: str | None = None,
     referer: str | None = None,
     extra: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: float = 25,
 ) -> dict:
     headers = build_headers(ua, cookie=cookie, referer=referer, extra=extra)
 
@@ -346,8 +369,8 @@ def http_get(
         "request_headers": headers,
     }
     try:
-        req = Request(url, headers=headers)
-        with urlopen(req, timeout=25) as resp:
+        req = Request(url, data=data, headers=headers)
+        with urlopen(req, timeout=timeout) as resp:
             body = resp.read()
             result.update(
                 {
@@ -400,6 +423,140 @@ def mint_vfy(origin: str, ua: str, referer: str, emit: ProbeLog) -> tuple[str, s
 
     emit(f"  token body            {snippet(token, 200)!r}")
     return secrets.token_hex(16), "random fallback (endpoint unavailable)"
+
+
+_CRYPTO = None
+
+
+class EnvelopeError(RuntimeError):
+    """The /__kx/ handshake could not produce a playlist."""
+
+
+def _crypto():
+    """Import the ECDH/HKDF/AES-GCM pieces only when they are needed."""
+    global _CRYPTO
+    if _CRYPTO is None:
+        try:
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        except ImportError as exc:
+            raise EnvelopeError(
+                "the new playlist handshake needs the 'cryptography' package "
+                "(pip install cryptography)"
+            ) from exc
+        _CRYPTO = (ec, serialization, hashes, HKDF, AESGCM)
+    return _CRYPTO
+
+
+def envelope_id_for(url: str) -> str | None:
+    """The 32-hex folder id that the envelope endpoint knows this URL by."""
+    path = urlparse(url).path
+    match = HLS_ITEM_RE.search(path) or FOLDER_ITEM_RE.match(path)
+    return match.group(1).upper() if match else None
+
+
+def key_id_for(url: str) -> str | None:
+    """The 32-hex id of an #EXT-X-KEY URI (/__k/<id>)."""
+    match = KEY_URI_RE.search(urlparse(url).path)
+    return match.group(1).upper() if match else None
+
+
+def _open_envelope_batch(ids: list[str], ua: str, referer: str) -> dict:
+    ec, serialization, hashes, HKDF, AESGCM = _crypto()
+
+    private = ec.generate_private_key(ec.SECP256R1())
+    public_b64 = base64.b64encode(
+        private.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+    ).decode("ascii")
+    payload = json.dumps({"i": ids, "p": public_b64}).encode("utf-8")
+    origin = "{uri.scheme}://{uri.netloc}".format(uri=urlparse(referer))
+
+    res = http_get(
+        ENVELOPE_ORIGIN + "/__kx/",
+        ua,
+        referer=referer,
+        data=payload,
+        extra={
+            "Accept": "*/*",
+            "Content-Type": "text/plain",
+            "Origin": origin,
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "cross-site",
+        },
+        timeout=30,
+    )
+    if not res["ok"]:
+        reason = res["error"] or f"HTTP {res['status']}"
+        raise EnvelopeError(f"key exchange failed: {reason}")
+
+    try:
+        sealed = json.loads(res["body"].decode("utf-8"))
+        server_key = ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), base64.b64decode(sealed["s"])
+        )
+        shared = private.exchange(ec.ECDH(), server_key)
+        key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=base64.b64decode(sealed["a"]),
+            info=b"ykk3|batch",
+        ).derive(shared)
+        clear = AESGCM(key).decrypt(
+            base64.b64decode(sealed["n"]),
+            base64.b64decode(sealed["c"]),
+            ",".join(ids).encode("utf-8"),
+        )
+        package = json.loads(clear.decode("utf-8"))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EnvelopeError(f"unexpected key exchange response: {exc}") from exc
+    except Exception as exc:
+        raise EnvelopeError(
+            f"key exchange decrypt failed: {type(exc).__name__}: {exc}"
+        ) from exc
+
+    items: dict[str, dict] = {}
+    for raw_id, raw in (package.get("items") or {}).items():
+        if not isinstance(raw, dict):
+            continue
+        playlist = raw.get("m")
+        key_bytes = None
+        if raw.get("k"):
+            try:
+                candidate = base64.b64decode(raw["k"])
+            except (TypeError, ValueError):
+                candidate = b""
+            if len(candidate) == 16:
+                key_bytes = candidate
+        if isinstance(playlist, str) and playlist:
+            items[str(raw_id).upper()] = {"m": playlist, "k": key_bytes}
+    return items
+
+
+def open_envelope(ids: list[str], ua: str, referer: str) -> dict:
+    """Unwrap /hls/<id>.m3u8 playlists through the /__kx/ handshake."""
+    wanted = [value.upper() for value in dict.fromkeys(ids)]
+    items: dict[str, dict] = {}
+    for start in range(0, len(wanted), ENVELOPE_BATCH):
+        batch = wanted[start:start + ENVELOPE_BATCH]
+        last: EnvelopeError | None = None
+        for attempt in range(1, 4):
+            try:
+                items.update(_open_envelope_batch(batch, ua, referer))
+                last = None
+                break
+            except EnvelopeError as exc:
+                last = exc
+                if attempt < 3:
+                    time.sleep(0.4 * attempt)
+        if last is not None:
+            raise last
+    return items
 
 
 def print_response(label: str, res: dict, emit: ProbeLog, body_chars: int = 500) -> None:
@@ -486,6 +643,55 @@ def extract_signals(page_url: str, html: str) -> dict:
     }
 
 
+def summarize_playlist(
+    url: str,
+    text: str,
+    content_type: str | None = None,
+    status: int | None = None,
+    error: str | None = None,
+    denied: bool = False,
+) -> dict:
+    playlist = looks_like_playlist(text)
+    info = {
+        "url": url,
+        "ok": error is None,
+        "status": status,
+        "denied": denied,
+        "error": error,
+        "content_type": content_type,
+        "bytes": len(text),
+        "is_playlist": playlist,
+        "is_gate": looks_like_gate(text),
+        "segment_count": len(re.findall(r"^#EXTINF", text, re.M)) if playlist else 0,
+        "endlist": "#EXT-X-ENDLIST" in text,
+        "first_segment": None,
+        "head": snippet(text, 280),
+        "body": text if playlist else "",
+        "keys": {},
+    }
+    if playlist:
+        segs = [
+            line.strip()
+            for line in text.splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        info["first_segment"] = segs[0] if segs else None
+        info["segment_exts"] = sorted(
+            {Path(urlparse(s).path).suffix.lower() for s in segs if urlparse(s).path}
+        )
+    return info
+
+
+def log_playlist_info(info: dict, emit: ProbeLog) -> None:
+    emit(f"  is #EXTM3U            {info['is_playlist']}")
+    emit(f"  is cookie gate        {info['is_gate']}")
+    emit(f"  EXTINF lines          {info['segment_count']}")
+    emit(f"  VOD (#EXT-X-ENDLIST)  {info['endlist']}")
+    emit(f"  first segment         {info['first_segment']}")
+    if info.get("segment_exts"):
+        emit(f"  segment suffixes      {info['segment_exts']}")
+
+
 def diagnose_playlist(
     url: str,
     ua: str,
@@ -495,38 +701,33 @@ def diagnose_playlist(
 ) -> dict:
     res = http_get(url, ua, cookie=cookie, referer=referer)
     text = res["body"].decode("utf-8", "replace")
-    info = {
-        "url": url,
-        "ok": res["ok"],
-        "status": res["status"],
-        "denied": res["status"] in (401, 403),
-        "error": res["error"],
-        "content_type": res["headers"].get("Content-Type") or res["headers"].get("content-type"),
-        "bytes": len(res["body"]),
-        "is_playlist": looks_like_playlist(text),
-        "is_gate": looks_like_gate(text),
-        "segment_count": len(re.findall(r"^#EXTINF", text, re.M)) if looks_like_playlist(text) else 0,
-        "endlist": "#EXT-X-ENDLIST" in text,
-        "first_segment": None,
-        "head": snippet(text, 280),
-        "body": text if looks_like_playlist(text) else "",
-    }
-    if info["is_playlist"]:
-        segs = [
-            line.strip()
-            for line in text.splitlines()
-            if line.strip() and not line.startswith("#")
-        ]
-        info["first_segment"] = segs[0] if segs else None
-        info["segment_exts"] = sorted({Path(urlparse(s).path).suffix.lower() for s in segs if urlparse(s).path})
+    info = summarize_playlist(
+        url,
+        text,
+        content_type=res["headers"].get("Content-Type") or res["headers"].get("content-type"),
+        status=res["status"],
+        error=res["error"],
+        denied=res["status"] in (401, 403),
+    )
+    info["ok"] = res["ok"]
     print_response(f"PLAYLIST PROBE  {url}", res, emit, body_chars=350)
-    emit(f"  is #EXTM3U            {info['is_playlist']}")
-    emit(f"  is cookie gate        {info['is_gate']}")
-    emit(f"  EXTINF lines          {info['segment_count']}")
-    emit(f"  VOD (#EXT-X-ENDLIST)  {info['endlist']}")
-    emit(f"  first segment         {info['first_segment']}")
-    if info.get("segment_exts"):
-        emit(f"  segment suffixes      {info['segment_exts']}")
+    log_playlist_info(info, emit)
+    return info
+
+
+def diagnose_envelope(url: str, item: dict, emit: ProbeLog) -> dict:
+    text = item["m"]
+    info = summarize_playlist(
+        url,
+        text,
+        content_type="application/vnd.apple.mpegurl (envelope)",
+        status=200,
+    )
+    emit.hr(f"PLAYLIST ENVELOPE  {url}")
+    emit("  handshake             ECDH P-256 / HKDF-SHA256 / AES-GCM")
+    emit(f"  playlist bytes        {len(text)}")
+    emit(f"  AES-128 key           {'yes (16 bytes)' if item.get('k') else 'no'}")
+    log_playlist_info(info, emit)
     return info
 
 
@@ -548,10 +749,58 @@ def item_stem(page_url: str) -> str:
     return f"{host}_{secrets.token_hex(4)}"
 
 
-def save_playlist_file(out_dir: Path, stem: str, body: str) -> Path:
+def rewrite_key_uris(
+    text: str,
+    playlist_url: str,
+    keys: dict[str, bytes] | None,
+    target_dir: Path,
+    stem: str,
+) -> tuple[str, list[Path]]:
+    """Point #EXT-X-KEY URIs at local copies of envelope keys.
+
+    The key bytes arrive with the playlist envelope, so there is no key
+    URL a normal player could fetch. Writing the bytes beside the playlist
+    keeps the saved .m3u8 usable in VLC/ffmpeg.
+    """
+    if not keys:
+        return text, []
+
+    names: dict[str, str] = {}
+    written: list[Path] = []
+
+    def replace(match: re.Match) -> str:
+        target = urljoin(playlist_url, match.group(1).strip())
+        kid = key_id_for(target)
+        if not kid or kid not in keys:
+            return match.group(0)
+        name = names.get(kid)
+        if name is None:
+            name = f"{stem}.key" if not names else f"{stem}_{len(names) + 1}.key"
+            path = target_dir / name
+            path.write_bytes(keys[kid])
+            names[kid] = name
+            written.append(path)
+        return f'URI="{name}"'
+
+    return URI_ATTR.sub(replace, text), written
+
+
+def save_playlist_file(
+    out_dir: Path,
+    stem: str,
+    body: str,
+    playlist_url: str = "",
+    keys: dict[str, bytes] | None = None,
+    emit: ProbeLog | None = None,
+) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    text, key_paths = rewrite_key_uris(text, playlist_url, keys, out_dir, stem)
     path = out_dir / f"{stem}.m3u8"
-    path.write_text(body.replace("\r\n", "\n").replace("\r", "\n"), encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
+    if emit:
+        for key_path in key_paths:
+            emit(f"  wrote AES key         {key_path}  ({key_path.stat().st_size} bytes)")
     return path
 
 
@@ -726,11 +975,13 @@ def fetch_segments_to_local(
     cancel: threading.Event | None = None,
     cookie: str | None = None,
     cookie_host: str | None = None,
+    keys: dict[str, bytes] | None = None,
 ) -> dict:
     """Download every segment and every URI= target with Python.
 
     Writes a rewritten playlist inside seg_dir that references the local
-    file names, so ffmpeg never has to open a TLS connection.
+    file names, so ffmpeg never has to open a TLS connection. AES-128 key
+    URIs that arrived through the envelope are written out as local files.
     """
     lines = playlist_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     seg_dir.mkdir(parents=True, exist_ok=True)
@@ -738,6 +989,7 @@ def fetch_segments_to_local(
     used: dict[str, int] = {}
     plan: list[tuple[str, str]] = []
     local_lines: list[str] = []
+    local_keys: dict[str, str] = {}
 
     def schedule(raw: str) -> str:
         full = urljoin(playlist_url, raw.strip())
@@ -745,11 +997,25 @@ def fetch_segments_to_local(
         plan.append((full, name))
         return name
 
+    def schedule_uri(raw: str) -> str:
+        full = urljoin(playlist_url, raw.strip())
+        kid = key_id_for(full)
+        if kid and keys and kid in keys:
+            name = local_keys.get(kid)
+            if name is None:
+                name = f"key_{kid.lower()}.bin"
+                path = seg_dir / name
+                if not path.exists() or path.stat().st_size != len(keys[kid]):
+                    path.write_bytes(keys[kid])
+                local_keys[kid] = name
+            return name
+        return schedule(full)
+
     for line in lines:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             if URI_ATTR.search(line):
-                local_lines.append(URI_ATTR.sub(lambda m: f'URI="{schedule(m.group(1))}"', line))
+                local_lines.append(URI_ATTR.sub(lambda m: f'URI="{schedule_uri(m.group(1))}"', line))
             else:
                 local_lines.append(line)
             continue
@@ -757,6 +1023,8 @@ def fetch_segments_to_local(
 
     total = len(plan)
     emit(f"  files to fetch        {total}  (up to {downloader.workers} at once)")
+    if local_keys:
+        emit(f"  AES keys on disk      {len(local_keys)}")
 
     fetched = 0
     skipped = 0
@@ -858,7 +1126,7 @@ def mux_mp4(
         "-stats",
         "-n",
         "-protocol_whitelist",
-        "file",
+        "file,crypto",
         "-allowed_extensions",
         "ALL",
         "-allowed_segment_extensions",
@@ -1043,21 +1311,47 @@ def run_probe(
     playlist_hits = []
     gated: list[str] = []
     denied: list[str] = []
+    envelope_problems: list[str] = []
     for kind, url in signals["candidates"]:
         if is_cancelled():
             return cancel_result()
         if urlparse(url).netloc.endswith("googletagmanager.com"):
             emit(f"\n  skip analytics iframe  {url}")
             continue
-        info = diagnose_playlist(
-            url,
-            ua,
-            referer=page_final_url,
-            emit=emit,
-            cookie=cookie_for(url, minted, page_host),
-        )
+        info = None
+        envelope_id = envelope_id_for(url)
+        if envelope_id:
+            try:
+                package = open_envelope([envelope_id], ua, page_final_url)
+                item = package.get(envelope_id)
+                if item and item.get("m"):
+                    info = diagnose_envelope(url, item, emit)
+                    if item.get("k"):
+                        info["keys"] = {envelope_id: item["k"]}
+                else:
+                    emit(f"\n  envelope has no playlist for {envelope_id}; trying a direct fetch")
+            except EnvelopeError as exc:
+                envelope_problems.append(f"{url}: {exc}")
+                emit(f"\n  envelope failed         {exc}")
+                emit("  falling back to a direct playlist fetch")
+            except Exception as exc:
+                envelope_problems.append(f"{url}: {type(exc).__name__}: {exc}")
+                emit(f"\n  envelope failed         {type(exc).__name__}: {exc}")
+                emit("  falling back to a direct playlist fetch")
+        if info is None:
+            info = diagnose_playlist(
+                url,
+                ua,
+                referer=page_final_url,
+                emit=emit,
+                cookie=cookie_for(url, minted, page_host),
+            )
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", urlparse(url).path.strip("/")) or "playlist"
         maybe_save(args.save_dir, f"03_{kind}_{safe}.txt", info["head"].encode("utf-8", "replace"), emit)
+        if not info["is_playlist"] and RELAY_PATH_RE.match(urlparse(url).path):
+            emit(f"    DIAG: {url}")
+            emit("    uses the encrypted relay player (/media/<session>), not the /hls/ envelope.")
+            emit("    this build does not implement the relay session protocol yet.")
         if info["is_playlist"]:
             playlist_hits.append((kind, url, info))
         elif info["is_gate"]:
@@ -1073,11 +1367,19 @@ def run_probe(
             emit("  DIAG: the playlist URL needs the same vfy cookie as the page.")
             emit("  next: re-run; if it still fails, the gate may bind vfy to IP or UA.")
             error = "playlist URL served the cookie gate instead of #EXTM3U"
+        elif envelope_problems:
+            emit("  no candidate could be unwrapped and no direct fetch was #EXTM3U.")
+            emit("  envelope handshake errors:")
+            for problem in envelope_problems:
+                emit(f"    {problem}")
+            emit("  next: install the crypto dependency (pip install cryptography),")
+            emit("        then check whether the key exchange host changed.")
+            error = "playlist envelope handshake failed"
         elif denied:
             emit("  the playlist URL was denied by the server (HTTP 401/403).")
             emit("  DIAG: this is an access-control response, not a missing-candidate bug.")
-            emit("  the site's player receives the playlist through its own envelope;")
-            emit("  this tool does not implement that envelope.")
+            emit("  if this is a /media/... URL, the site uses its encrypted relay player;")
+            emit("  this build does not implement the relay session protocol yet.")
             error = "playlist denied by the server (HTTP 401/403)"
         else:
             emit("  no candidate body was #EXTM3U.")
@@ -1113,7 +1415,14 @@ def run_probe(
             "error": "playlist body missing",
         }
 
-    saved_m3u8 = save_playlist_file(out_dir, stem, info["body"])
+    saved_m3u8 = save_playlist_file(
+        out_dir,
+        stem,
+        info["body"],
+        playlist_url=info["url"],
+        keys=info.get("keys"),
+        emit=emit,
+    )
     emit(f"  wrote m3u8            {saved_m3u8}  ({saved_m3u8.stat().st_size} bytes)")
 
     seg_dir = out_dir / f"{stem}_segments"
@@ -1141,6 +1450,7 @@ def run_probe(
             cancel=cancel,
             cookie=minted,
             cookie_host=page_host,
+            keys=info.get("keys"),
         )
         if dl.get("cancelled") or is_cancelled():
             return cancel_result()
@@ -1171,6 +1481,11 @@ def run_probe(
                             playlist_deleted = True
                     except OSError as exc:
                         emit(f"  could not remove playlist {saved_m3u8}: {exc}")
+                    for key_path in out_dir.glob(f"{stem}*.key"):
+                        try:
+                            key_path.unlink()
+                        except OSError:
+                            pass
                     emit(
                         f"  removed temp files    segments={segments_deleted}  "
                         f"playlist={playlist_deleted}"

@@ -15,6 +15,13 @@ if not defined PY (
     if not errorlevel 1 set "PY=python3"
 )
 if not defined PY (
+    for %%V in (313 312 311 310) do (
+        if not defined PY if exist "%LocalAppData%\Programs\Python\Python%%V\python.exe" (
+            set "PY=%LocalAppData%\Programs\Python\Python%%V\python.exe"
+        )
+    )
+)
+if not defined PY (
     echo Python 3 was not found on PATH.
     echo Install Python from https://www.python.org/downloads/ and try again.
     pause

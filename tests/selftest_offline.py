@@ -12,7 +12,9 @@ Run:  python tests/selftest_offline.py
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -31,6 +33,16 @@ sys.path.insert(0, str(ROOT))
 
 import find_m3u8_diag as engine  # noqa: E402
 import webui  # noqa: E402
+
+try:
+    from cryptography.hazmat.primitives import hashes, padding, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    HAVE_CRYPTO = True
+except ImportError:  # the legacy tests do not need it
+    HAVE_CRYPTO = False
 
 FAKE = {"segment_count": 4, "segment_delay": 0.02}
 TS_BYTES = b""
@@ -61,6 +73,52 @@ def playlist_text(base: str, item_id: str) -> str:
     for i in range(FAKE["segment_count"]):
         lines.append("#EXTINF:1.000000,")
         lines.append(f"{base}/seg_{item_id}/segment_{i:04d}.jpg")
+    lines.append("#EXT-X-ENDLIST")
+    return "\n".join(lines) + "\n"
+
+
+# --- the newer /__kx/ envelope handshake -----------------------------------
+
+ENVELOPE_ITEM = "60"
+ENVELOPE_TOKEN = VFY
+ENVELOPE_PLAYLIST_ID = "0123456789ABCDEF0123456789ABCDEF"
+ENVELOPE_KEY = bytes.fromhex("00112233445566778899aabbccddeeff")
+ENVELOPE_IV = bytes.fromhex("000102030405060708090a0b0c0d0e0f")
+ENVELOPE_SEGMENTS = 4
+
+
+def envelope_item_html() -> str:
+    name = "Envelope Video"
+    return (
+        "<!DOCTYPE html><html><head>"
+        f"<title>Site Brand - {name}</title></head><body>"
+        f"<h1>{name}</h1>"
+        '<div class="flowplayer player_3" '
+        f'data-video-url="/hls/{ENVELOPE_PLAYLIST_ID}.m3u8"></div>'
+        "</body></html>"
+    )
+
+
+def encrypted_segment(data: bytes) -> bytes:
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(data) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(ENVELOPE_KEY), modes.CBC(ENVELOPE_IV)).encryptor()
+    return encryptor.update(padded) + encryptor.finalize()
+
+
+def envelope_playlist(base: str) -> str:
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        "#EXT-X-TARGETDURATION:2",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        f'#EXT-X-KEY:METHOD=AES-128,URI="{base}/__k/{ENVELOPE_PLAYLIST_ID}",'
+        f"IV=0x{ENVELOPE_IV.hex()}",
+    ]
+    for index in range(ENVELOPE_SEGMENTS):
+        lines.append("#EXTINF:1.000000,")
+        lines.append(f"{base}/eseg_{index}.jpg")
     lines.append("#EXT-X-ENDLIST")
     return "\n".join(lines) + "\n"
 
@@ -135,6 +193,139 @@ class FakeSite:
 
     def item_url(self, item_id):
         return f"http://127.0.0.1:{self.port}/item?_Action=items&items_id={item_id}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class EnvelopeHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    segments: list[bytes] = []
+
+    def log_message(self, *args):
+        pass
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+
+    def _send(self, body: bytes, ctype: str, status: int = 200) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        cookie = self.headers.get("Cookie") or ""
+
+        if parsed.path == "/drm-key" and query.get("issue") == ["1"]:
+            self._send(ENVELOPE_TOKEN.encode(), "text/plain; charset=utf-8")
+            return
+
+        if parsed.path == "/item":
+            if f"vfy={ENVELOPE_TOKEN}" in cookie:
+                self._send(envelope_item_html().encode(), "text/html; charset=UTF-8")
+            else:
+                self._send(GATE_HTML.encode(), "text/html; charset=UTF-8")
+            return
+
+        # Direct access is forbidden; only the envelope carries the playlist.
+        if parsed.path == f"/hls/{ENVELOPE_PLAYLIST_ID}.m3u8":
+            self._send(b"forbidden", "text/plain", 403)
+            return
+
+        if parsed.path.startswith("/eseg_"):
+            try:
+                index = int(parsed.path[len("/eseg_"):-len(".jpg")])
+                body = self.segments[index]
+            except (ValueError, IndexError):
+                self._send(b"not found", "text/plain", 404)
+                return
+            self._send(body, "image/jpeg")
+            return
+
+        if parsed.path == f"/__k/{ENVELOPE_PLAYLIST_ID}":
+            self._send(b"forbidden", "text/plain", 403)
+            return
+
+        self._send(b"not found", "text/plain", 404)
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path != "/__kx/":
+            self._send(b"not found", "text/plain", 404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            request = json.loads(self.rfile.read(length))
+            ids = [str(value).upper() for value in request["i"]]
+            client_key = ec.EllipticCurvePublicKey.from_encoded_point(
+                ec.SECP256R1(), base64.b64decode(request["p"])
+            )
+            server_key = ec.generate_private_key(ec.SECP256R1())
+            shared = server_key.exchange(ec.ECDH(), client_key)
+            salt = os.urandom(16)
+            key = HKDF(
+                algorithm=hashes.SHA256(), length=32, salt=salt, info=b"ykk3|batch"
+            ).derive(shared)
+            playlist = envelope_playlist(f"http://{self.headers.get('Host')}")
+            items = {}
+            for playlist_id in ids:
+                if playlist_id == ENVELOPE_PLAYLIST_ID:
+                    items[playlist_id] = {
+                        "m": playlist,
+                        "k": base64.b64encode(ENVELOPE_KEY).decode(),
+                    }
+            plain = json.dumps({"items": items}).encode()
+            iv = os.urandom(12)
+            sealed = AESGCM(key).encrypt(iv, plain, ",".join(ids).encode())
+            public = base64.b64encode(
+                server_key.public_key().public_bytes(
+                    serialization.Encoding.X962,
+                    serialization.PublicFormat.UncompressedPoint,
+                )
+            ).decode()
+            body = json.dumps({
+                "s": public,
+                "a": base64.b64encode(salt).decode(),
+                "n": base64.b64encode(iv).decode(),
+                "c": base64.b64encode(sealed).decode(),
+            }).encode()
+        except Exception:
+            self._send(b'{"e":"bad"}', "application/json", 400)
+            return
+        self._send(body, "application/json")
+
+
+class EnvelopeSite:
+    def __init__(self):
+        EnvelopeHandler.segments = [
+            encrypted_segment(TS_BYTES) for _ in range(ENVELOPE_SEGMENTS)
+        ]
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), EnvelopeHandler)
+        self.server.daemon_threads = True
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def port(self):
+        return self.server.server_address[1]
+
+    @property
+    def base(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    def item_url(self):
+        return f"{self.base}/item?_Action=items&items_id={ENVELOPE_ITEM}"
 
     def close(self):
         self.server.shutdown()
@@ -270,6 +461,46 @@ def test_cli(fake, tmp):
     check("keep run keeps playlist", (keep_out / "items_2.m3u8").is_file())
     check("keep run keeps segments", (keep_out / "items_2_segments").is_dir())
     check("keep run still makes mp4", (keep_out / "Sample Video 2 [items_2].mp4").is_file())
+
+
+def test_envelope(site, tmp):
+    env = dict(os.environ)
+    env["YASY_ENVELOPE_ORIGIN"] = site.base
+
+    log = tmp / "envelope.log"
+    out = tmp / "env_out"
+    args = [
+        sys.executable, str(ROOT / "find_m3u8_diag.py"), site.item_url(),
+        "--out-dir", str(out), "--delete-segments", "--workers", "4",
+        "--log", str(log),
+    ]
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=240, cwd=str(tmp), env=env)
+    mp4 = out / "Envelope Video [items_60].mp4"
+    check("envelope cli exit code 0", proc.returncode == 0, proc.stdout + proc.stderr)
+    check("envelope mp4 produced", mp4.is_file() and mp4.stat().st_size > 10_000, proc.stdout)
+    check("envelope temp segments removed", not (out / "items_60_segments").exists())
+    check("envelope playlist removed", not (out / "items_60.m3u8").exists())
+    check("envelope key removed", not list(out.glob("items_60*.key")))
+
+    text = log.read_text(encoding="utf-8")
+    check("log used the drm-key token", "issued by /drm-key" in text)
+    check("log names the envelope", "PLAYLIST ENVELOPE" in text)
+    check("log found the AES key", "AES-128 key           yes (16 bytes)" in text)
+
+    keep_out = tmp / "env_keep"
+    keep = subprocess.run(
+        [sys.executable, str(ROOT / "find_m3u8_diag.py"), site.item_url(),
+         "--out-dir", str(keep_out), "--no-mp4", "--log", str(tmp / "env_keep.log")],
+        capture_output=True, text=True, timeout=240, cwd=str(tmp), env=env,
+    )
+    playlist = keep_out / "items_60.m3u8"
+    key = keep_out / "items_60.key"
+    check("no-mp4 run exit code 0", keep.returncode == 0, keep.stdout + keep.stderr)
+    check("no-mp4 saved the playlist", playlist.is_file())
+    check("no-mp4 saved the local key", key.is_file() and key.read_bytes() == ENVELOPE_KEY)
+    body = playlist.read_text(encoding="utf-8") if playlist.is_file() else ""
+    check("saved playlist points at the local key", 'URI="items_60.key"' in body, body[:300])
+    check("saved playlist keeps remote segments", "/eseg_0.jpg" in body)
 
 
 def test_web_api(fake, tmp):
@@ -438,7 +669,10 @@ def main() -> int:
     global TS_BYTES
     TS_BYTES = make_ts(tmp / "sample.ts")
     fake = FakeSite()
+    envelope = EnvelopeSite() if HAVE_CRYPTO else None
     print(f"fake site on port {fake.port}, work dir {tmp}")
+    if envelope:
+        print(f"envelope site on port {envelope.port}")
     try:
         print("Name extraction")
         test_name_extraction()
@@ -446,6 +680,11 @@ def main() -> int:
         test_link_parsing()
         print("CLI engine")
         test_cli(fake, tmp)
+        if envelope:
+            print("New /__kx/ envelope + AES-128")
+            test_envelope(envelope, tmp)
+        else:
+            print("Envelope tests skipped: cryptography is not installed")
         print("Web API, scheduler, cancel/retry, media")
         manager, api, server = test_web_api(fake, tmp)
         print("Persistence")
@@ -458,6 +697,8 @@ def main() -> int:
         print(f"\nTEST FAILED: {exc}")
         return 1
     finally:
+        if envelope:
+            envelope.close()
         fake.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
